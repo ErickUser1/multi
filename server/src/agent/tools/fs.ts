@@ -63,10 +63,14 @@ export const writeTool: Tool = {
     const content = reqString(input, "content");
     const p = safePath(ctx.workspaceDir, rel);
     noEsDelDocumento(ctx, p);
-    await noPisarLoQueNoViste(ctx, p, rel);
-    // write es incondicional (crear/sobrescribir a propósito): expected undefined.
-    // Igual pasa por el mutex → nunca dos escrituras simultáneas a la misma ruta.
-    await casWrite(ctx, { path: p, rel, content });
+    const validado = await noPisarLoQueNoViste(ctx, p, rel);
+    // La escritura se condiciona a lo que se acaba de validar (o a que el
+    // archivo siga sin existir). Antes era incondicional: dos agentes podían
+    // pasar la revisión a la vez, y el segundo pisaba al primero ya dentro del
+    // candado. Lo encontró el experimento de concurrencia (experimentos/), que
+    // perdía cambios con 2 y 4 agentes aun con el control prendido. Con la
+    // comparación bajo el candado, el que llega tarde recibe el rechazo y relee.
+    await casWrite(ctx, { path: p, rel, content, expected: validado });
     // Lo que acaba de escribir entero también lo vio.
     if (ctx.agentId) fileMutation.registrarVisto(p, ctx.agentId, content);
     ctx.emit?.({ type: "file:changed", path: rel, action: "write" });
@@ -219,13 +223,18 @@ export const fsTools: Tool[] = [readTool, writeTool, editTool, globTool, grepToo
  * escritura pasa, y puede adaptarlo como haga falta. No aplica a archivos
  * nuevos ni a los que solo ha tocado este agente, así que quien trabaja solo no
  * nota nada.
+ *
+ * Devuelve el contenido que validó (null si el archivo no existía), para que la
+ * escritura se compare contra eso bajo el candado. `undefined` = sin agente.
  */
-async function noPisarLoQueNoViste(ctx: ToolContext, p: string, rel: string): Promise<void> {
+async function noPisarLoQueNoViste(ctx: ToolContext, p: string, rel: string): Promise<string | null | undefined> {
   const yo = ctx.agentId;
-  if (!yo || !existsSync(p)) return;
+  // Sin agente (la CLI, un script) no hay a quién proteger: escritura libre.
+  if (!yo) return undefined;
+  if (!existsSync(p)) return null;
 
   const actual = await readFile(p, "utf8");
-  if (fileMutation.loVio(p, yo, actual)) return;
+  if (fileMutation.loVio(p, yo, actual)) return actual;
 
   // Los autores salen de los commits (uno por turno, firmado por el agente) y,
   // para lo que aún no llega a un commit, de quién escribió último.
@@ -235,7 +244,7 @@ async function noPisarLoQueNoViste(ctx: ToolContext, p: string, rel: string): Pr
   // Solo agentes: los commits de personas son vueltas atrás en el historial,
   // que restauran código que escribió algún agente.
   const otros = [...autores].filter((a) => a !== yo && /^agente-\d+$/.test(a));
-  if (otros.length === 0) return;
+  if (otros.length === 0) return actual;
 
   const quien = otros.includes(enVuelo ?? "") ? enVuelo! : otros[0];
   throw new ToolError(

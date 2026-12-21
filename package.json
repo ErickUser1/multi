@@ -39,6 +39,7 @@
     "demo:roles": "npm run demo:roles -w server",
     "demo:seleccion-multiple": "npm run demo:seleccion-multiple -w server",
     "experimento:concurrencia": "npm run experimento:concurrencia -w server --",
+    "experimento:concurrencia-real": "npm run experimento:concurrencia-real -w server --",
     "demo:providers": "npm run demo:providers -w server",
     "dev:test": "npm run dev:test -w server",
     "demo:presupuesto": "npm run demo:presupuesto -w server",

@@ -69,6 +69,9 @@ jobs:
       - run: npm run demo:plantillas
       - run: npm run demo:roles
       - run: npm run demo:seleccion-multiple
+      # Versión corta del experimento del artículo: falla si con el control de
+      # concurrencia se pierde algún cambio.
+      - run: npm run experimento:concurrencia -- --agentes 2,4 --cambios 5 --repeticiones 2 --salida /tmp/experimento
       - run: npm run demo:documento
       - run: npm run demo:doc-sync
       - run: npm run demo:comentarios

@@ -20,6 +20,7 @@ import { localRunner } from "../engine/runner.js";
  *   npm run experimento:concurrencia-real                       # solo estima, no gasta
  *   npm run experimento:concurrencia-real -- --confirmar        # corre de verdad
  *   npm run experimento:concurrencia-real -- --agentes 2,4 --tareas 5 --repeticiones 3 --modos libre,completo
+ *   npm run experimento:concurrencia-real -- --modos completo --condiciones con,sin --agentes 2,4,8 --repeticiones 5
  *   npm run experimento:concurrencia-real -- --simulado         # modelo de mentira, para probar el cableado
  *
  * Cada agente recibe `tareas` pedidos seguidos, uno por turno, cada uno con
@@ -31,6 +32,16 @@ import { localRunner } from "../engine/runner.js";
  * - libre: el agente decide cómo hacerlo (en la práctica, edit_file).
  * - completo: se le pide reescribir el archivo entero con write_file, el caso
  *   en que la escritura condicional tiene que rechazar.
+ *
+ * Dos condiciones (--condiciones con,sin), con el mismo modelo, el mismo pedido
+ * y las mismas tools:
+ * - con: el agente tiene identidad y la escritura condicional está activa.
+ * - sin: el agente corre sin identidad (agentId), y entonces write_file escribe
+ *   directo, sin comprobar si el archivo cambió. Es lo único que cambia.
+ * "sin" solo se permite en modo completo: edit_file relee y valida dentro de la
+ * propia tool aunque no haya identidad, así que en modo libre no sería "sin".
+ *
+ * Los resultados se guardan después de cada corrida: si se corta, queda lo que iba.
  *
  * Al final se revisa el archivo: entradas presentes, perdidas y duplicadas.
  */
@@ -47,6 +58,7 @@ const AGENTES = arg("agentes", "2,4").split(",").map(Number);
 const TAREAS = Number(arg("tareas", "5"));
 const REPETICIONES = Number(arg("repeticiones", "3"));
 const MODOS = arg("modos", "libre,completo").split(",") as Modo[];
+const CONDICIONES = arg("condiciones", "con").split(",") as Condicion[];
 const SALIDA = resolve(arg("salida", "../experimentos"));
 const CONFIRMAR = bandera("confirmar");
 const SIMULADO = bandera("simulado");
@@ -55,8 +67,15 @@ const PRECIO_ENTRADA = Number(arg("precio-entrada", "0"));
 const PRECIO_SALIDA = Number(arg("precio-salida", "0"));
 
 type Modo = "libre" | "completo";
+type Condicion = "con" | "sin";
 for (const m of MODOS) {
   if (m !== "libre" && m !== "completo") throw new Error(`modo desconocido: ${m}`);
+}
+for (const c of CONDICIONES) {
+  if (c !== "con" && c !== "sin") throw new Error(`condición desconocida: ${c}`);
+}
+if (CONDICIONES.includes("sin") && MODOS.includes("libre")) {
+  throw new Error("la condición sin control solo aplica al modo completo: agrega --modos completo");
 }
 
 // ── El archivo compartido ───────────────────────────────────────────────────
@@ -156,11 +175,14 @@ const RECHAZO = /cambió desde que lo leíste|que no has visto|lo modificó|lo m
 
 interface Resultado {
   modo: Modo;
+  condicion: Condicion;
   agentes: number;
   repeticion: number;
   esperados: number;
   presentes: number;
   perdidos: number;
+  /** De los perdidos, los que sí se escribieron y otro agente borró. */
+  sobrescritos: number;
   duplicados: number;
   /** Tareas en las que el agente terminó su turno (no se cortó por error). */
   tareasTerminadas: number;
@@ -192,19 +214,22 @@ async function nuevaSala(raiz: string, nombre: string): Promise<string> {
 async function corrida(
   base: ModelProvider | null,
   modo: Modo,
+  condicion: Condicion,
   nAgentes: number,
   repeticion: number,
   raiz: string,
 ): Promise<Resultado> {
-  const dir = await nuevaSala(raiz, `${modo}-${nAgentes}-${repeticion}`);
+  const dir = await nuevaSala(raiz, `${modo}-${condicion}-${nAgentes}-${repeticion}`);
   const r: Resultado = {
-    modo, agentes: nAgentes, repeticion, esperados: nAgentes * TAREAS, presentes: 0, perdidos: 0, duplicados: 0,
+    modo, condicion, agentes: nAgentes, repeticion, esperados: nAgentes * TAREAS, presentes: 0, perdidos: 0,
+    sobrescritos: 0, duplicados: 0,
     tareasTerminadas: 0, rechazos: 0, tareasConRechazo: 0, recuperadas: 0,
     writeFile: 0, editFile: 0, readFile: 0, otrasTools: 0, vueltas: 0,
     gasto: { llamadas: 0, entrada: 0, salida: 0, cache: 0 },
     entradaConRechazo: [], entradaSinRechazo: [], errores: [], ms: 0,
   };
   const conRechazo: string[] = [];
+  const escritas = new Set<string>();
 
   const agente = async (id: string) => {
     const modelo = SIMULADO ? proveedorSimulado(dir) : base!;
@@ -218,7 +243,7 @@ async function corrida(
           workspaceDir: dir,
           messages: [] as Message[],
           userMessage: pedido(modo, marca),
-          agentId: id,
+          agentId: condicion === "con" ? id : undefined,
           runner: localRunner(dir),
           callbacks: {
             onToolEnd: ({ name, result, isError }) => {
@@ -227,6 +252,7 @@ async function corrida(
               else if (name === "read_file") r.readFile++;
               else r.otrasTools++;
               if (isError && RECHAZO.test(result)) rechazos++;
+              if (!isError && (name === "write_file" || name === "edit_file")) escritas.add(marca);
             },
           },
         });
@@ -260,6 +286,7 @@ async function corrida(
     }
   }
   r.perdidos = r.esperados - r.presentes;
+  r.sobrescritos = [...escritas].filter((m) => veces(m) === 0).length;
   r.tareasConRechazo = conRechazo.length;
   r.recuperadas = conRechazo.filter((m) => veces(m) > 0).length;
   return r;
@@ -279,20 +306,75 @@ const f = (x: number, d = 1) => x.toFixed(d);
 const mds = (xs: number[], d = 1) => `${f(media(xs), d)} ± ${f(desv(xs), d)}`;
 const miles = (x: number) => Math.round(x).toLocaleString("es-MX");
 
-/** Estimación gruesa antes de gastar: ~3 llamadas por tarea, prompt del sistema + tools por llamada. */
+/** Estimación gruesa antes de gastar, con lo medido en la primera corrida (~37 a 66 mil tokens por tarea). */
 function estimar(): { tareas: number; entrada: number; salida: number } {
-  const tareas = AGENTES.reduce((a, n) => a + n, 0) * TAREAS * REPETICIONES * MODOS.length;
-  // Prompt del sistema (~9k tokens) + specs de tools (~3k) + la conversación.
-  const porLlamada = 13_000;
-  const llamadas = 3.5;
-  return { tareas, entrada: tareas * llamadas * porLlamada, salida: tareas * llamadas * 400 };
+  const tareas = AGENTES.reduce((a, n) => a + n, 0) * TAREAS * REPETICIONES * MODOS.length * CONDICIONES.length;
+  // Casi todo es el prompt del sistema y las specs de las tools, que van en cada llamada.
+  const porLlamada = 11_500;
+  const llamadas = 4.7;
+  return { tareas, entrada: tareas * llamadas * porLlamada, salida: tareas * llamadas * 100 };
+}
+
+/** Escribe la tabla y el CSV con lo que haya hasta ahora. */
+async function guardar(resultados: Resultado[], base: ModelProvider | null) {
+  const filas = [
+    "| Modo | Control | Agentes | n | Perdidos (%) | Sobrescritos | Duplicados | Rechazos | Recuperadas tras rechazo | write_file / edit_file | Vueltas por tarea | Tokens entrada por tarea | Extra por rechazo | Tiempo (s) |",
+    "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+  ];
+  const csv = [
+    "modo,condicion,agentes,repeticion,esperados,presentes,perdidos,sobrescritos,duplicados,tareas_terminadas,rechazos,tareas_con_rechazo,recuperadas," +
+      "write_file,edit_file,read_file,otras_tools,vueltas,llamadas,tokens_entrada,tokens_salida,tokens_cache,errores,ms",
+  ];
+  for (const modo of MODOS) {
+    for (const n of AGENTES) for (const condicion of CONDICIONES) {
+      const rs = resultados.filter((x) => x.modo === modo && x.condicion === condicion && x.agentes === n);
+      if (!rs.length) continue;
+      const conR = rs.reduce((a, x) => a + x.tareasConRechazo, 0);
+      const rec = rs.reduce((a, x) => a + x.recuperadas, 0);
+      const extra = media(rs.flatMap((x) => x.entradaConRechazo)) - media(rs.flatMap((x) => x.entradaSinRechazo));
+      filas.push(
+        `| ${modo} | ${condicion} | ${n} | ${rs.length} | ${mds(rs.map((x) => (100 * x.perdidos) / x.esperados))} | ` +
+          `${rs.reduce((a, x) => a + x.sobrescritos, 0)} | ${mds(rs.map((x) => x.duplicados))} | ` +
+          `${mds(rs.map((x) => x.rechazos))} | ${conR ? `${rec}/${conR}` : "—"} | ` +
+          `${rs.reduce((a, x) => a + x.writeFile, 0)} / ${rs.reduce((a, x) => a + x.editFile, 0)} | ` +
+          `${mds(rs.map((x) => x.vueltas / x.esperados), 2)} | ${miles(media(rs.map((x) => x.gasto.entrada / x.esperados)))} | ` +
+          `${conR ? `+${miles(extra)}` : "—"} | ${mds(rs.map((x) => x.ms / 1000))} |`,
+      );
+    }
+  }
+  for (const x of resultados) {
+    csv.push(
+      [x.modo, x.condicion, x.agentes, x.repeticion, x.esperados, x.presentes, x.perdidos, x.sobrescritos, x.duplicados, x.tareasTerminadas,
+        x.rechazos, x.tareasConRechazo, x.recuperadas, x.writeFile, x.editFile, x.readFile, x.otrasTools, x.vueltas,
+        x.gasto.llamadas, x.gasto.entrada, x.gasto.salida, x.gasto.cache, x.errores.length, Math.round(x.ms)].join(","),
+    );
+  }
+
+  const total = resultados.reduce(
+    (a, x) => ({ entrada: a.entrada + x.gasto.entrada, salida: a.salida + x.gasto.salida }),
+    { entrada: 0, salida: 0 },
+  );
+  const encabezado =
+    `Experimento de concurrencia con agentes reales (${new Date().toISOString().slice(0, 10)})\n\n` +
+    `Modelo: ${SIMULADO ? "simulado" : base!.defaultModel} · agentes ${AGENTES.join(", ")} · ${TAREAS} tareas por agente · ` +
+    `${REPETICIONES} repeticiones\n` +
+    `Tokens totales: ${miles(total.entrada)} de entrada, ${miles(total.salida)} de salida.\n` +
+    `Valores: media ± desviación estándar de las repeticiones. "n": repeticiones que hay detrás de cada fila. ` +
+    `"Sobrescritos": total de cambios que sí se escribieron y otro agente borró. "Extra por rechazo": tokens de entrada de una tarea ` +
+    `con al menos un rechazo menos los de una sin rechazo.\n\n`;
+  const nombre = SIMULADO ? "concurrencia-real-simulado" : "concurrencia-real";
+  await mkdir(SALIDA, { recursive: true });
+  await writeFile(join(SALIDA, `${nombre}.md`), encabezado + filas.join("\n") + "\n", "utf8");
+  await writeFile(join(SALIDA, `${nombre}.csv`), csv.join("\n") + "\n", "utf8");
+  return { filas, total, nombre };
 }
 
 async function main() {
   if (existsSync(".env")) process.loadEnvFile(".env");
   console.log("=== Experimento de concurrencia con agentes reales ===");
   console.log(
-    `agentes ${AGENTES.join(", ")} · ${TAREAS} tareas por agente · ${REPETICIONES} repeticiones · modos ${MODOS.join(", ")}` +
+    `agentes ${AGENTES.join(", ")} · ${TAREAS} tareas por agente · ${REPETICIONES} repeticiones · modos ${MODOS.join(", ")} · ` +
+      `condiciones ${CONDICIONES.map((c) => `${c} control`).join(", ")}` +
       (SIMULADO ? " · MODELO SIMULADO" : "") + "\n",
   );
 
@@ -322,14 +404,20 @@ async function main() {
     for (const modo of MODOS) {
       for (const n of AGENTES) {
         for (let rep = 1; rep <= REPETICIONES; rep++) {
-          const res = await corrida(base, modo, n, rep, raiz);
-          resultados.push(res);
-          console.log(
-            `  ${modo.padEnd(8)} ${n} agentes, rep ${rep}: ${res.perdidos} perdidos de ${res.esperados}, ` +
-              `${res.duplicados} duplicados, ${res.rechazos} rechazos, ${res.recuperadas}/${res.tareasConRechazo} recuperadas, ` +
-              `${miles(res.gasto.entrada)} tokens entrada, ${f(res.ms / 1000)} s`,
-          );
-          for (const e of res.errores) console.log(`    error: ${e}`);
+          // Las condiciones van alternadas, no una tanda completa y luego la otra:
+          // así un rato lento de la API les pega a las dos por igual.
+          for (const condicion of CONDICIONES) {
+            const res = await corrida(base, modo, condicion, n, rep, raiz);
+            resultados.push(res);
+            console.log(
+              `  ${modo} ${condicion} control, ${n} agentes, rep ${rep}: ${res.perdidos} perdidos de ${res.esperados} ` +
+                `(${res.sobrescritos} sobrescritos), ${res.duplicados} duplicados, ${res.rechazos} rechazos, ` +
+                `${res.recuperadas}/${res.tareasConRechazo} recuperadas, ` +
+                `${miles(res.gasto.entrada)} tokens entrada, ${f(res.ms / 1000)} s`,
+            );
+            for (const e of res.errores) console.log(`    error: ${e}`);
+            await guardar(resultados, base);
+          }
         }
       }
     }
@@ -337,62 +425,15 @@ async function main() {
     await rm(raiz, { recursive: true, force: true });
   }
 
-  const filas = [
-    "| Modo | Agentes | Perdidos (%) | Duplicados | Rechazos | Recuperadas tras rechazo | write_file / edit_file | Vueltas por tarea | Tokens entrada por tarea | Extra por rechazo | Tiempo (s) |",
-    "|---|---|---|---|---|---|---|---|---|---|---|",
-  ];
-  const csv = [
-    "modo,agentes,repeticion,esperados,presentes,perdidos,duplicados,tareas_terminadas,rechazos,tareas_con_rechazo,recuperadas," +
-      "write_file,edit_file,read_file,otras_tools,vueltas,llamadas,tokens_entrada,tokens_salida,tokens_cache,errores,ms",
-  ];
-  for (const modo of MODOS) {
-    for (const n of AGENTES) {
-      const rs = resultados.filter((x) => x.modo === modo && x.agentes === n);
-      if (!rs.length) continue;
-      const conR = rs.reduce((a, x) => a + x.tareasConRechazo, 0);
-      const rec = rs.reduce((a, x) => a + x.recuperadas, 0);
-      const extra = media(rs.flatMap((x) => x.entradaConRechazo)) - media(rs.flatMap((x) => x.entradaSinRechazo));
-      filas.push(
-        `| ${modo} | ${n} | ${mds(rs.map((x) => (100 * x.perdidos) / x.esperados))} | ${mds(rs.map((x) => x.duplicados))} | ` +
-          `${mds(rs.map((x) => x.rechazos))} | ${conR ? `${rec}/${conR}` : "—"} | ` +
-          `${rs.reduce((a, x) => a + x.writeFile, 0)} / ${rs.reduce((a, x) => a + x.editFile, 0)} | ` +
-          `${mds(rs.map((x) => x.vueltas / x.esperados), 2)} | ${miles(media(rs.map((x) => x.gasto.entrada / x.esperados)))} | ` +
-          `${conR ? `+${miles(extra)}` : "—"} | ${mds(rs.map((x) => x.ms / 1000))} |`,
-      );
-    }
-  }
-  for (const x of resultados) {
-    csv.push(
-      [x.modo, x.agentes, x.repeticion, x.esperados, x.presentes, x.perdidos, x.duplicados, x.tareasTerminadas,
-        x.rechazos, x.tareasConRechazo, x.recuperadas, x.writeFile, x.editFile, x.readFile, x.otrasTools, x.vueltas,
-        x.gasto.llamadas, x.gasto.entrada, x.gasto.salida, x.gasto.cache, x.errores.length, Math.round(x.ms)].join(","),
-    );
-  }
-
-  const total = resultados.reduce(
-    (a, x) => ({ entrada: a.entrada + x.gasto.entrada, salida: a.salida + x.gasto.salida }),
-    { entrada: 0, salida: 0 },
-  );
-  const encabezado =
-    `Experimento de concurrencia con agentes reales (${new Date().toISOString().slice(0, 10)})\n\n` +
-    `Modelo: ${SIMULADO ? "simulado" : base!.defaultModel} · agentes ${AGENTES.join(", ")} · ${TAREAS} tareas por agente · ` +
-    `${REPETICIONES} repeticiones\n` +
-    `Tokens totales: ${miles(total.entrada)} de entrada, ${miles(total.salida)} de salida.\n` +
-    `Valores: media ± desviación estándar de las repeticiones. "Extra por rechazo": tokens de entrada de una tarea ` +
-    `con al menos un rechazo menos los de una sin rechazo.\n\n`;
-  const nombre = SIMULADO ? "concurrencia-real-simulado" : "concurrencia-real";
-  await mkdir(SALIDA, { recursive: true });
-  await writeFile(join(SALIDA, `${nombre}.md`), encabezado + filas.join("\n") + "\n", "utf8");
-  await writeFile(join(SALIDA, `${nombre}.csv`), csv.join("\n") + "\n", "utf8");
-
+  const { filas, total, nombre } = await guardar(resultados, base);
   console.log("\n" + filas.join("\n"));
   console.log(`\nTokens totales: ${miles(total.entrada)} de entrada, ${miles(total.salida)} de salida.`);
   console.log(`Resultados en ${join(SALIDA, `${nombre}.md`)} y .csv`);
 
-  // Con el modelo simulado no se debe perder nada: si pasa, es el mecanismo y que
+  // Con el modelo simulado y el control activo no se debe perder nada: si pasa, es el mecanismo y que
   // truene en CI. Con un modelo real una pérdida también puede ser el modelo, y
   // eso es un resultado, no un error.
-  const perdidos = resultados.reduce((a, x) => a + x.perdidos, 0);
+  const perdidos = resultados.filter((x) => x.condicion === "con").reduce((a, x) => a + x.perdidos, 0);
   if (SIMULADO && perdidos > 0) {
     console.error(`\nSe perdieron ${perdidos} entradas con el control activo.`);
     process.exit(1);
